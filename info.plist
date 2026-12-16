@@ -40,7 +40,7 @@
 				<key>argumenttype</key>
 				<integer>2</integer>
 				<key>keyword</key>
-				<string>clear</string>
+				<string>cl</string>
 				<key>subtext</key>
 				<string>清除通知中心内当前可访问的全部通知</string>
 				<key>text</key>
@@ -59,153 +59,139 @@
 			<key>config</key>
 			<dict>
 				<key>applescript</key>
-				<string>-- 代码目的：
--- 从 Alfred 打开 macOS 通知中心，并清除其中可访问的通知。
---
--- 代码逻辑：
--- 1. 通过菜单栏时钟的 AXIdentifier 打开通知中心。
--- 2. 逐个执行通知卡片的最后一个 Accessibility action，并在每次操作后重新获取 UI。
--- 3. 成功时安静退出；权限不足或 UI 改版时显示错误对话框。
---
--- 必需输入：
--- - Alfred 已获“辅助功能”权限，并获准控制 System Events。
---
--- 预期输出：
--- - 通知中心被清空；失败时显示原因，不创建新的系统通知。
+				<string>-- 代码目的：安全清除通知中心的通知。
+-- 代码逻辑：1. 定位通知列表。2. 优先清除分组并检查进度。3. 恢复窗口状态。
+-- 必需输入：Alfred 的辅助功能与 System Events 自动化权限。
+-- 预期输出：成功静默退出，异常时报告原因。
 
-on showFailure(messageText)
-	try
-		display dialog messageText with title "清除通知失败" buttons {"好"} default button 1 with icon caution
-	end try
-end showFailure
+on clockPress()
+ tell application "System Events"
+  tell process "ControlCenter"
+   set clk to first menu bar item of menu bar 1 whose value of attribute "AXIdentifier" is "com.apple.menuextra.clock"
+   perform action "AXPress" of clk
+  end tell
+ end tell
+end clockPress
 
-on notificationWindow()
-	tell application "System Events"
-		if exists process "NotificationCenter" then
-			tell process "NotificationCenter"
-				if exists window 1 then
-					set candidateWindow to window 1
-					try
-						if visible of candidateWindow then return candidateWindow
-					on error
-						return candidateWindow
-					end try
-				end if
-			end tell
-		end if
-		if exists process "Notification Center" then
-			tell process "Notification Center"
-				if exists window 1 then return window 1
-			end tell
-		end if
-	end tell
-	return missing value
-end notificationWindow
+on panelOpen()
+ -- 横幅也有滚动区域；展开后的面板还包含小组件容器。
+ tell application "System Events" to tell process "NotificationCenter"
+  try
+   return (exists scroll area 1 of group 1 of group 1 of window 1) and (exists group 1 of group 1 of group 1 of window 1)
+  on error number -1719
+   return false
+  end try
+ end tell
+end panelOpen
 
-on waitForNotificationWindow()
-	repeat 20 times
-		set candidateWindow to my notificationWindow()
-		if candidateWindow is not missing value then return candidateWindow
-		delay 0.1
-	end repeat
-	return missing value
-end waitForNotificationWindow
+on cards()
+ tell application "System Events" to tell process "NotificationCenter"
+  set pane to group 1 of scroll area 1 of group 1 of group 1 of window 1
+  set kinds to subrole of UI elements of pane
+  set batch to {}
+  set singles to {}
+  repeat with i from 1 to count kinds
+   set k to item i of kinds
+   if k is "AXNotificationCenterBannerStack" then
+    set end of batch to i
+   else if k is "AXNotificationCenterBanner" then
+    set end of singles to i
+   else
+    error "通知列表含无法识别的元素，已停止。"
+   end if
+  end repeat
+  return {batch &amp; singles, count batch}
+ end tell
+end cards
 
-on pressClock()
-	tell application "System Events"
-		tell process "ControlCenter"
-			repeat with menuItemRef in menu bar items of menu bar 1
-				set clockCandidate to contents of menuItemRef
-				try
-					if value of attribute "AXIdentifier" of clockCandidate is "com.apple.menuextra.clock" then
-						perform action "AXPress" of clockCandidate
-						return true
-					end if
-				end try
-			end repeat
-			try
-				perform action "AXPress" of menu bar item 1 of menu bar 1
-				return true
-			end try
-		end tell
-	end tell
-	return false
-end pressClock
+on dismissIndex(labels, grouped)
+ if grouped then
+  set allowed to {"Clear All", "全部清除", "清除全部", "全部清除通知", "清除所有通知"}
+ else
+  set allowed to {"Close", "Dismiss", "Clear", "关闭", "清除", "關閉"}
+ end if
+ repeat with i from 1 to count labels
+  if (item i of labels) is in allowed then return i
+ end repeat
+ error "没有找到明确的清除操作，已停止。"
+end dismissIndex
 
-on performFirstDismissAction(rootElement)
-	tell application "System Events"
-		try
-			set descendants to entire contents of rootElement
-		on error
-			return false
-		end try
-		repeat with descendantRef in descendants
-			set candidate to contents of descendantRef
-			try
-				set candidateSubrole to value of attribute "AXSubrole" of candidate as text
-				if candidateSubrole contains "AXNotificationCenter" then
-					set candidateActions to actions of candidate
-					if (count of candidateActions) > 0 then
-						perform last item of candidateActions
-						return true
-					end if
-				end if
-			end try
-		end repeat
-	end tell
-	return false
-end performFirstDismissAction
+on visitCard(i, grouped, previewOnly)
+ tell application "System Events" to tell process "NotificationCenter"
+  set card to UI element i of group 1 of scroll area 1 of group 1 of group 1 of window 1
+  set labels to description of actions of card
+  set idx to my dismissIndex(labels, grouped)
+  set targetAction to action idx of card
+  if description of targetAction is not item idx of labels then error "通知内容已变化，请重试。"
+  if not previewOnly then perform targetAction
+  return item idx of labels
+ end tell
+end visitCard
+
+on sweep(previewOnly)
+ set deadline to (current date) + 30
+ set {ids, groupsN} to my cards()
+ if previewOnly then
+  set found to {}
+  repeat with j from 1 to count ids
+   set end of found to my visitCard(item j of ids, j ≤ groupsN, true)
+  end repeat
+  return found
+ end if
+ repeat while (count ids) &gt; 0
+  if (current date) ≥ deadline then error "清除超时，请检查剩余通知。"
+  set oldCount to count ids
+  my visitCard(item 1 of ids, groupsN &gt; 0, false)
+  -- 等待列表实际缩短，避免重复操作同一张卡片。
+  repeat 25 times
+   delay 0.04
+   set {ids, groupsN} to my cards()
+   if (count ids) &lt; oldCount then exit repeat
+  end repeat
+  if (count ids) ≥ oldCount then error "通知数量没有减少，已停止。"
+ end repeat
+ return "完成"
+end sweep
+
+on clearPanel(previewOnly)
+ tell application "System Events" to if not UI elements enabled then error "请允许 Alfred 使用辅助功能。"
+ set openedHere to false
+ try
+  if not my panelOpen() then
+   my clockPress()
+   set openedHere to true
+   repeat 40 times
+    delay 0.05
+    if my panelOpen() then exit repeat
+   end repeat
+   if not my panelOpen() then error "无法识别通知中心窗口。"
+  end if
+  -- 通知列表比外层窗口稍晚出现。
+  repeat 12 times
+   try
+    set {ids, n} to my cards()
+    if ids is not {} then exit repeat
+   end try
+   delay 0.05
+  end repeat
+  set outcome to my sweep(previewOnly)
+ on error msg number num
+  if openedHere and my panelOpen() then my clockPress()
+  error msg number num
+ end try
+ if openedHere and my panelOpen() then my clockPress()
+ return outcome
+end clearPanel
 
 on alfred_script(q)
-	set openedByWorkflow to false
-	try
-		tell application "System Events" to set accessibilityEnabled to UI elements enabled
-		if not accessibilityEnabled then
-			my showFailure("请在“系统设置 → 隐私与安全性 → 辅助功能”中允许 Alfred，然后重试。")
-			return "未清除：缺少辅助功能权限。"
-		end if
-
-		set candidateWindow to my notificationWindow()
-		if candidateWindow is missing value then
-			if not my pressClock() then error "找不到菜单栏时钟。"
-			set openedByWorkflow to true
-			set candidateWindow to my waitForNotificationWindow()
-		end if
-		if candidateWindow is missing value then error "通知中心未能打开。"
-
-		set clearedCount to 0
-		set consecutiveMisses to 0
-		-- ponytail: 500 次上限只用于防止 Accessibility action 假成功造成死循环；确有更多通知时再提高。
-		repeat 500 times
-			if my performFirstDismissAction(candidateWindow) then
-				set clearedCount to clearedCount + 1
-				set consecutiveMisses to 0
-			else
-				set consecutiveMisses to consecutiveMisses + 1
-				if consecutiveMisses is 2 then exit repeat
-			end if
-			delay 0.08
-			set refreshedWindow to my waitForNotificationWindow()
-			if refreshedWindow is missing value then
-				if my pressClock() then set refreshedWindow to my waitForNotificationWindow()
-			end if
-			if refreshedWindow is not missing value then set candidateWindow to refreshedWindow
-		end repeat
-
-		if openedByWorkflow then my pressClock()
-		if clearedCount is 0 then return "通知中心没有可清除的通知。"
-		return "已执行 " &amp; clearedCount &amp; " 次清除操作。"
-	on error errMsg number errNum
-		if openedByWorkflow then
-			try
-				my pressClock()
-			end try
-		end if
-		set failureMessage to "错误 " &amp; errNum &amp; "：" &amp; errMsg &amp; return &amp; return &amp; "请检查 Alfred 的“辅助功能”和“自动化 → System Events”权限。"
-		my showFailure(failureMessage)
-		return "未清除：" &amp; errMsg
-	end try
-end alfred_script</string>
+ try
+  return my clearPanel(false)
+ on error msg number num
+  if num is -1743 then set msg to "请允许 Alfred 自动化控制 System Events。"
+  display dialog msg with title "清除通知失败" buttons {"好"} default button 1 with icon caution
+ end try
+end alfred_script
+</string>
 				<key>cachescript</key>
 				<false/>
 			</dict>
