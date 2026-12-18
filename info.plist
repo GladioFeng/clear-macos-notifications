@@ -62,7 +62,7 @@
 				<string>-- 代码目的：安全清除通知中心的通知。
 -- 代码逻辑：1. 定位通知列表。2. 优先清除分组并检查进度。3. 恢复窗口状态。
 -- 必需输入：Alfred 的辅助功能与 System Events 自动化权限。
--- 预期输出：成功静默退出，异常时报告原因。
+-- 预期输出：成功或失败均静默退出。
 
 on clockPress()
  tell application "System Events"
@@ -186,9 +186,8 @@ end clearPanel
 on alfred_script(q)
  try
   return my clearPanel(false)
- on error msg number num
-  if num is -1743 then set msg to "请允许 Alfred 自动化控制 System Events。"
-  display dialog msg with title "清除通知失败" buttons {"好"} default button 1 with icon caution
+ on error
+  return ""
  end try
 end alfred_script
 </string>
